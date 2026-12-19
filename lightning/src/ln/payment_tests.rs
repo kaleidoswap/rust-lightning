@@ -4523,7 +4523,7 @@ fn no_missing_sent_on_reload() {
 	do_no_missing_sent_on_reload(true, false);
 }
 
-fn do_claim_from_closed_chan(fail_payment: bool) {
+fn do_claim_from_closed_chan(fail_payment: bool, simultaneous_expiry: bool) {
 	// Previously, LDK would refuse to claim a payment if a channel on which the payment was
 	// received had been closed between when the HTLC was received and when we went to claim it.
 	// This makes sense in the payment case - why pay an on-chain fee to claim the HTLC when
@@ -4538,7 +4538,7 @@ fn do_claim_from_closed_chan(fail_payment: bool) {
 	// Since we now have code to handle this anyway we should allow it.
 
 	// Build 4 nodes and send an MPP payment across two paths. By building a route manually set the
-	// CLTVs on the paths to different value resulting in a different claim deadline.
+	// CLTVs on the paths to expire either together or four blocks apart.
 	let chanmon_cfgs = create_chanmon_cfgs(4);
 	let node_cfgs = create_node_cfgs(4, &chanmon_cfgs);
 	let mut legacy_cfg = test_legacy_channel_config();
@@ -4582,7 +4582,8 @@ fn do_claim_from_closed_chan(fail_payment: bool) {
 	// Note that we add an extra 1 in the send pipeline to compensate for any blocks found while
 	// the HTLC is being relayed.
 	route.paths[0].hops[1].cltv_expiry_delta = TEST_FINAL_CLTV + 8;
-	route.paths[1].hops[1].cltv_expiry_delta = TEST_FINAL_CLTV + 12;
+	route.paths[1].hops[1].cltv_expiry_delta =
+		TEST_FINAL_CLTV + if simultaneous_expiry { 8 } else { 12 };
 	let final_cltv = nodes[0].best_block_info().1 + TEST_FINAL_CLTV + 8 + 1;
 
 	nodes[0].router.expect_find_route(route_params.clone(), Ok(route.clone()));
@@ -4610,12 +4611,13 @@ fn do_claim_from_closed_chan(fail_payment: bool) {
 	let receive_event =
 		pass_along_path(&nodes[0], path_b, amt_msat, hash, Some(payment_secret), msg_b, true, None);
 
-	match receive_event.unwrap() {
-		Event::PaymentClaimable { claim_deadline, .. } => {
+	let inbound_id = match receive_event.unwrap() {
+		Event::PaymentClaimable { claim_deadline, payment_id, .. } => {
 			assert_eq!(claim_deadline.unwrap(), final_cltv - HTLC_FAIL_BACK_BUFFER);
+			payment_id.unwrap()
 		},
 		_ => panic!(),
-	}
+	};
 
 	// Ensure that the claim_deadline is correct, with the payment failing at exactly the given
 	// height.
@@ -4625,15 +4627,29 @@ fn do_claim_from_closed_chan(fail_payment: bool) {
 		- if fail_payment { 0 } else { 2 };
 	connect_blocks(&nodes[3], blocks);
 	if fail_payment {
-		// We fail the HTLC on the A->B->D path first as it expires 4 blocks earlier. We go ahead
-		// and expire both immediately, though, by connecting another 4 blocks.
 		let reason = HTLCHandlingFailureType::Receive { payment_hash: hash };
-		expect_and_process_pending_htlcs_and_htlc_handling_failed(
-			&nodes[3],
-			core::slice::from_ref(&reason),
-		);
-		connect_blocks(&nodes[3], 4);
-		expect_and_process_pending_htlcs_and_htlc_handling_failed(&nodes[3], &[reason]);
+		let check_expiry = |expected: &[PaymentId], failures| {
+			let events = nodes[3].node.get_and_clear_pending_events();
+			let ids: Vec<_> = events.iter().filter_map(|ev| match ev {
+				Event::HTLCHandlingFailed { expired_inbound_payment_id, .. } => {
+					*expired_inbound_payment_id
+				},
+				_ => panic!(),
+			}).collect();
+			assert_eq!(ids, expected);
+			expect_htlc_failure_conditions(events, &vec![reason.clone(); failures]);
+			expect_and_process_pending_htlcs(&nodes[3], false);
+			assert!(nodes[3].node.get_and_clear_pending_events().is_empty());
+		};
+		if simultaneous_expiry {
+			// Emit the original attempt ID exactly once, across both parts.
+			check_expiry(&[inbound_id], 2);
+		} else {
+			// Neither subset can identify the full set on its own.
+			check_expiry(&[], 1);
+			connect_blocks(&nodes[3], 4);
+			check_expiry(&[], 1);
+		}
 
 		let reason = PaymentFailureReason::RecipientRejected;
 		pass_failed_payment_back(&nodes[0], &[path_a, path_b], false, hash, reason);
@@ -4714,8 +4730,13 @@ fn do_claim_from_closed_chan(fail_payment: bool) {
 
 #[test]
 fn claim_from_closed_chan() {
-	do_claim_from_closed_chan(true);
-	do_claim_from_closed_chan(false);
+	do_claim_from_closed_chan(true, false);
+	do_claim_from_closed_chan(false, false);
+}
+
+#[test]
+fn complete_mpp_expiry_identifies_the_inbound_attempt_once() {
+	do_claim_from_closed_chan(true, true);
 }
 
 #[test]

@@ -1951,6 +1951,11 @@ pub enum Event {
 		///
 		/// This field will be `None` only for objects serialized prior to LDK 0.2.0.
 		failure_reason: Option<HTLCHandlingFailureReason>,
+		/// The inbound attempt whose entire claimable HTLC set expired together.
+		/// Matches the ID from [`Event::PaymentClaimable`]. A failure for one
+		/// part or for another attempt sharing the same hash is insufficient.
+		/// Absent for older events and when the full set cannot be identified.
+		expired_inbound_payment_id: Option<PaymentId>,
 	},
 	/// Indicates that a transaction originating from LDK needs to have its fee bumped. This event
 	/// requires confirmed external funds to be readily available to spend.
@@ -2545,6 +2550,7 @@ impl Writeable for Event {
 				ref prev_channel_ids,
 				ref failure_type,
 				ref failure_reason,
+				ref expired_inbound_payment_id,
 			} => {
 				25u8.write(writer)?;
 				// Legacy field is written for backwards compatibility. We don't want to fail writes
@@ -2560,6 +2566,7 @@ impl Writeable for Event {
 					(1, failure_reason, option),
 					(2, failure_type, required),
 					(3, *prev_channel_ids, required),
+					(5, expired_inbound_payment_id, option),
 				})
 			},
 			&Event::BumpTransaction(ref event) => {
@@ -3166,6 +3173,7 @@ impl MaybeReadable for Event {
 					let mut failure_reason = None;
 					let mut failure_type_opt = UpgradableRequired(None);
 					let mut prev_channel_ids = vec![];
+					let mut expired_inbound_payment_id = None;
 					read_tlv_fields!(reader, {
 						(0, prev_channel_id_legacy, required),
 						(1, failure_reason, option),
@@ -3173,6 +3181,7 @@ impl MaybeReadable for Event {
 						(3, prev_channel_ids, (default_value, vec![
 							prev_channel_id_legacy,
 						])),
+						(5, expired_inbound_payment_id, option),
 					});
 
 					// If a legacy HTLCHandlingFailureType::UnknownNextHop was written, upgrade
@@ -3193,6 +3202,7 @@ impl MaybeReadable for Event {
 							upgradable_required
 						),
 						failure_reason,
+						expired_inbound_payment_id,
 					}))
 				};
 				f()
