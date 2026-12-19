@@ -3412,7 +3412,7 @@ fn do_test_htlc_timeout(send_partial_mpp: bool) {
 
 	create_announced_chan_between_nodes(&nodes, 0, 1);
 
-	let our_payment_hash = if send_partial_mpp {
+	let (our_payment_hash, expected_expiry_id) = if send_partial_mpp {
 		let (route, our_payment_hash, _, payment_secret) =
 			get_route_and_payment_hash!(&nodes[0], nodes[1], 100000);
 		// Use the utility function send_payment_along_path to send the payment with MPP data which
@@ -3452,9 +3452,18 @@ fn do_test_htlc_timeout(send_partial_mpp: bool) {
 			false,
 			None,
 		);
-		our_payment_hash
+		(our_payment_hash, None)
 	} else {
-		route_payment(&nodes[0], &[&nodes[1]], 100000).1
+		let (route, hash, _, secret) = get_route_and_payment_hash!(&nodes[0], nodes[1], 100000);
+		let onion = RecipientOnionFields::secret_only(secret, 100000);
+		nodes[0].node.send_payment_with_route(route, hash, onion, PaymentId([42; 32])).unwrap();
+		check_added_monitors(&nodes[0], 1);
+		let msg = nodes[0].node.get_and_clear_pending_msg_events().pop().unwrap();
+		match pass_along_path(&nodes[0], &[&nodes[1]], 100000, hash, Some(secret), msg, true, None)
+		{
+			Some(Event::PaymentClaimable { payment_id: Some(id), .. }) => (hash, Some(id)),
+			_ => panic!("missing inbound payment ID"),
+		}
 	};
 
 	let mut block = create_dummy_block(nodes[0].best_block_hash(), 42, Vec::new());
@@ -3468,10 +3477,25 @@ fn do_test_htlc_timeout(send_partial_mpp: bool) {
 		connect_block(&nodes[1], &block);
 	}
 
-	expect_and_process_pending_htlcs_and_htlc_handling_failed(
-		&nodes[1],
+	let events = nodes[1].node.get_and_clear_pending_events();
+	assert_eq!(events.len(), 1);
+	// A persisted event must retain the exact ID even if the application
+	// restarts before consuming it. Incomplete MPPs have no such ID.
+	let encoded = events[0].encode();
+	let decoded = <Event as crate::util::ser::MaybeReadable>::read(&mut &encoded[..]).unwrap();
+	assert_eq!(decoded.as_ref(), Some(&events[0]));
+	match decoded.unwrap() {
+		Event::HTLCHandlingFailed { expired_inbound_payment_id, .. } => {
+			assert_eq!(expired_inbound_payment_id, expected_expiry_id);
+		},
+		_ => panic!("expected failed HTLC"),
+	}
+	expect_htlc_failure_conditions(
+		events,
 		&[HTLCHandlingFailureType::Receive { payment_hash: our_payment_hash }],
 	);
+	expect_and_process_pending_htlcs(&nodes[1], false);
+	assert!(nodes[1].node.get_and_clear_pending_events().is_empty());
 
 	check_added_monitors(&nodes[1], 1);
 	let htlc_timeout_updates = get_htlc_update_msgs(&nodes[1], &node_a_id);

@@ -8178,6 +8178,7 @@ impl<
 				self.pending_events.lock().unwrap().push_back((
 					events::Event::HTLCHandlingFailed {
 						prev_channel_ids: vec![incoming_channel_id],
+						expired_inbound_payment_id: None,
 						failure_type,
 						failure_reason: Some(failure_reason),
 					},
@@ -9797,7 +9798,23 @@ impl<
 	fn fail_htlc_backwards_internal(
 		&self, source: &HTLCSource, payment_hash: &PaymentHash, onion_error: &HTLCFailReason,
 		failure_type: HTLCHandlingFailureType,
+		from_monitor_update_completion: Option<PaymentCompleteUpdate>,
+	) {
+		self.fail_htlc_backwards_with_expiry(
+			source,
+			payment_hash,
+			onion_error,
+			failure_type,
+			from_monitor_update_completion,
+			None,
+		);
+	}
+
+	fn fail_htlc_backwards_with_expiry(
+		&self, source: &HTLCSource, payment_hash: &PaymentHash, onion_error: &HTLCFailReason,
+		failure_type: HTLCHandlingFailureType,
 		mut from_monitor_update_completion: Option<PaymentCompleteUpdate>,
+		expired_inbound_payment_id: Option<PaymentId>,
 	) {
 		// Ensure that no peer state channel storage lock is held when calling this function.
 		// This ensures that future code doesn't introduce a lock-order requirement for
@@ -9904,6 +9921,7 @@ impl<
 				pending_events.push_back((
 					events::Event::HTLCHandlingFailed {
 						prev_channel_ids: vec![*channel_id],
+						expired_inbound_payment_id,
 						failure_type,
 						failure_reason: Some(onion_error.into()),
 					},
@@ -9968,6 +9986,7 @@ impl<
 				let mut pending_events = self.pending_events.lock().unwrap();
 				pending_events.push_back((
 					events::Event::HTLCHandlingFailed {
+						expired_inbound_payment_id: None,
 						prev_channel_ids: previous_hop_data
 							.iter()
 							.map(|prev| prev.channel_id)
@@ -16998,7 +17017,7 @@ impl<
 									let reason = LocalHTLCFailureReason::CLTVExpiryTooSoon;
 									let data = self.get_htlc_inbound_temp_fail_data(reason);
 									let failure_type = source.failure_type(funded_channel.context.get_counterparty_node_id(), *channel_id);
-									timed_out_htlcs.push((source, payment_hash, HTLCFailReason::reason(reason, data), failure_type));
+									timed_out_htlcs.push((source, payment_hash, HTLCFailReason::reason(reason, data), failure_type, None));
 								}
 								let logger = WithChannelContext::from(&self.logger, &funded_channel.context, None);
 								if let Some(SpliceRbfAbort { tx_abort, splice_funding_failed }) = splice_rbf_abort {
@@ -17200,6 +17219,22 @@ impl<
 			// fail the HTLC.
 			self.claimable_payments.lock().unwrap().claimable_payments.retain(
 				|payment_hash, payment| {
+					// Identify the attempt under the same lock that removes it. A
+					// claim that already started is no longer in this map. Never
+					// infer failure from a partial MPP set or a hash alone.
+					let mut expired_id = None;
+					if payment.htlcs.iter().all(|h| h.mpp_part.check_onchain_timeout(height)) {
+						let total: u64 = payment.htlcs.iter().map(|h| h.mpp_part.value).sum();
+						if total > 0
+							&& payment
+								.htlcs
+								.iter()
+								.all(|h| h.mpp_part.total_value_received == Some(total))
+						{
+							expired_id =
+								Some(payment.inbound_payment_id(&self.inbound_payment_id_secret));
+						}
+					}
 					payment.htlcs.retain(|htlc| {
 						let htlc_timed_out = htlc.mpp_part.check_onchain_timeout(height);
 						if htlc_timed_out {
@@ -17214,6 +17249,7 @@ impl<
 								HTLCHandlingFailureType::Receive {
 									payment_hash: payment_hash.clone(),
 								},
+								expired_id.take(),
 							));
 						}
 						!htlc_timed_out
@@ -17237,6 +17273,7 @@ impl<
 							LocalHTLCFailureReason::ForwardExpiryBuffer,
 						),
 						HTLCHandlingFailureType::InvalidForward { requested_forward_scid },
+						None,
 					));
 					let logger = WithContext::from(
 						&self.logger,
@@ -17260,8 +17297,15 @@ impl<
 			let _ = self.handle_error(failure, counterparty_node_id);
 		}
 
-		for (source, payment_hash, reason, destination) in timed_out_htlcs.drain(..) {
-			self.fail_htlc_backwards_internal(&source, &payment_hash, &reason, destination, None);
+		for (source, payment_hash, reason, destination, expired_id) in timed_out_htlcs.drain(..) {
+			self.fail_htlc_backwards_with_expiry(
+				&source,
+				&payment_hash,
+				&reason,
+				destination,
+				None,
+				expired_id,
+			);
 		}
 
 		if needs_holding_cell_release
